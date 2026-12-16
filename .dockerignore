@@ -1,0 +1,9 @@
+node_modules
+coverage
+logs
+.env
+.git
+tests
+spike
+socket_prueba
+certs

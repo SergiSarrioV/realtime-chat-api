@@ -1,0 +1,9 @@
+node_modules/
+logs/
+.env
+.claude/
+AGENTS.md
+socket_prueba/
+Vaults/
+coverage/
+certs/

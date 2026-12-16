@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Spike PTT — realtime-chat-api</title>
+<!--
+  Cliente mínimo del spike PTT (ADR-008). NO es producto: sirve para validar los
+  KPIs MCPTT (access time <300ms p95; mouth-to-ear <300ms p95, este último a oído
+  con dos clientes). Se abre directamente en el navegador (file:// o cualquier
+  servidor estático): habla con la API por CORS (abierto en desarrollo).
+
+  Requisitos: backend arrancado con LIVEKIT_URL/API_KEY/API_SECRET en .env, y un
+  usuario con empresa y sala (miembro no bloqueado).
+
+  Flujo: login -> elegir sala -> conectar (socket registerGroup + voice-token ->
+  LiveKit; micrófono "prearmado": publicado y muteado) -> mantener pulsado HABLAR
+  (requestFloor -> floorGranted -> unmute) -> soltar (mute + releaseFloor).
+-->
+<script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; background: #111; color: #eee; }
+  fieldset { border: 1px solid #444; border-radius: 8px; margin-bottom: 1rem; }
+  legend { padding: 0 .5rem; color: #9cf; }
+  input, select, button { font-size: 1rem; padding: .4rem .6rem; margin: .2rem 0; border-radius: 6px; border: 1px solid #555; background: #222; color: #eee; }
+  button { cursor: pointer; background: #2a4; border: none; }
+  button:disabled { background: #444; cursor: not-allowed; }
+  #ptt { width: 100%; height: 110px; font-size: 1.6rem; border-radius: 12px; user-select: none; -webkit-user-select: none; touch-action: none; }
+  #ptt.granted { background: #c33; }
+  #ptt.waiting { background: #a80; }
+  #floorState { font-size: 1.1rem; margin: .5rem 0; }
+  #kpi { font-family: monospace; white-space: pre; background: #1a1a1a; padding: .6rem; border-radius: 8px; }
+  .log { font-family: monospace; font-size: .8rem; color: #8a8; max-height: 140px; overflow-y: auto; }
+</style>
+</head>
+<body>
+<h1>🎙️ Spike PTT</h1>
+
+<fieldset>
+  <legend>1 · Login</legend>
+  <input id="apiBase" value="http://localhost:8080" size="24" title="URL base de la API">
+  <br>
+  <input id="email" placeholder="email" autocomplete="username">
+  <input id="password" type="password" placeholder="password" autocomplete="current-password">
+  <button id="loginBtn">Entrar</button>
+  <span id="loginState"></span>
+</fieldset>
+
+<fieldset>
+  <legend>2 · Sala</legend>
+  <select id="roomSelect" disabled></select>
+  <button id="connectBtn" disabled>Conectar voz</button>
+  <span id="voiceState"></span>
+</fieldset>
+
+<fieldset>
+  <legend>3 · Hablar (mantén pulsado)</legend>
+  <div id="floorState">—</div>
+  <button id="ptt" disabled>HABLAR</button>
+</fieldset>
+
+<fieldset>
+  <legend>KPI · access time (pulsar → poder hablar)</legend>
+  <div id="kpi">sin muestras</div>
+  <p style="font-size:.85rem;color:#999">Objetivo ADR-008: &lt;300 ms p95. El <em>mouth-to-ear</em> se
+  valida con DOS clientes (dos navegadores/dispositivos): habla una sílaba seca y estima el
+  retardo a oído; para medirlo fino, graba ambos extremos con el móvil y compara las ondas.</p>
+</fieldset>
+
+<div class="log" id="log"></div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const log = (m) => { $('log').textContent = `${new Date().toISOString().slice(11,23)} ${m}\n` + $('log').textContent; };
+
+// Si la página se sirve por http(s) (no file://), usa el MISMO origen como API base:
+// así funciona al servirse desde el backend y evita mixed-content (https->http).
+if (location.origin && location.origin.startsWith('http')) $('apiBase').value = location.origin;
+
+let accessToken = null;
+let socket = null;
+let lkRoom = null;
+let groupId = null;
+let pressT0 = null;
+let holding = false;
+const samples = []; // access times (ms)
+
+const api = (path, opts = {}) => fetch($('apiBase').value + path, {
+  ...opts,
+  headers: {
+    'Content-Type': 'application/json',
+    ...(accessToken ? { 'Authorization': `Bearer ${accessToken}` } : {}),
+    ...(opts.headers || {})
+  }
+}).then(async (r) => {
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || body.msg || `HTTP ${r.status}`);
+  return body;
+});
+
+// --- 1. Login + listar salas ---
+$('loginBtn').onclick = async () => {
+  try {
+    const body = await api('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email: $('email').value, password: $('password').value })
+    });
+    accessToken = body.accessToken;
+    $('loginState').textContent = `✅ ${body.user?.name || 'ok'}`;
+    const { groups } = await api('/api/rooms/all_groups');
+    $('roomSelect').innerHTML = groups.map(g => `<option value="${g._id || g.id}">${g.name}</option>`).join('');
+    $('roomSelect').disabled = !groups.length;
+    $('connectBtn').disabled = !groups.length;
+    log(`login ok · ${groups.length} salas`);
+  } catch (e) { $('loginState').textContent = `❌ ${e.message}`; log(`login: ${e.message}`); }
+};
+
+// --- 2. Conectar señalización (Socket.IO) + media (LiveKit) ---
+$('connectBtn').onclick = async () => {
+  try {
+    groupId = $('roomSelect').value;
+    $('voiceState').textContent = '⏳';
+
+    // Señalización + floor control (el token viaja en query: deuda conocida del handshake)
+    socket = io($('apiBase').value, { query: { token: accessToken }, transports: ['websocket'] });
+    socket.on('connect_error', (e) => log(`socket error: ${e.message}`));
+    socket.emit('registerGroup', { groupId });
+    socket.on('groupJoined', () => log(`unido a la sala ${groupId} (señalización)`));
+    socket.on('error', (e) => log(`sala: ${e.message || JSON.stringify(e)}`));
+
+    socket.on('floorGranted', onFloorGranted);
+    socket.on('floorDenied', (d) => { pressT0 = null; setFloorUI('denied', d); });
+    socket.on('floorTaken', (d) => setFloorUI('taken', d));
+    socket.on('floorIdle', () => setFloorUI('idle'));
+    socket.on('floorRevoked', async (d) => {
+      log(`floor revocado: ${d.reason}`);
+      holding = false;
+      await lkRoom.localParticipant.setMicrophoneEnabled(false);
+      setFloorUI('idle');
+    });
+
+    // Media: token de voz -> sala LiveKit. La media va SOLO al SFU, nunca a Node.
+    const { token, url, room } = await api(`/api/rooms/${groupId}/voice-token`, { method: 'POST' });
+    lkRoom = new LivekitClient.Room();
+    lkRoom.on(LivekitClient.RoomEvent.TrackSubscribed, (track, pub, participant) => {
+      if (track.kind === 'audio') {
+        document.body.appendChild(track.attach());
+        log(`audio de ${participant.identity} suscrito`);
+      }
+    });
+    await lkRoom.connect(url, token);
+
+    // "Prearmar" el micro (patrón de concesión optimista, ADR-008): se publica la
+    // pista YA y se deja muteada; hablar luego es solo un unmute (rápido).
+    await lkRoom.localParticipant.setMicrophoneEnabled(true);
+    await lkRoom.localParticipant.setMicrophoneEnabled(false);
+
+    $('voiceState').textContent = `✅ sala LiveKit ${room}`;
+    $('ptt').disabled = false;
+    setFloorUI('idle');
+    log('voz conectada (micrófono prearmado y muteado)');
+  } catch (e) { $('voiceState').textContent = `❌ ${e.message}`; log(`voz: ${e.message}`); }
+};
+
+// --- 3. PTT ---
+async function onFloorGranted() {
+  if (!holding) { socket.emit('releaseFloor', { groupId }); return; } // soltó antes de la concesión
+  await lkRoom.localParticipant.setMicrophoneEnabled(true);
+  if (pressT0 !== null) {
+    const ms = Math.round(performance.now() - pressT0);
+    pressT0 = null;
+    samples.push(ms);
+    renderKPI();
+    log(`access time: ${ms} ms`);
+  }
+  setFloorUI('granted');
+}
+
+async function release() {
+  if (!holding) return;
+  holding = false;
+  pressT0 = null;
+  await lkRoom.localParticipant.setMicrophoneEnabled(false);
+  socket.emit('releaseFloor', { groupId });
+  setFloorUI('idle');
+}
+
+$('ptt').addEventListener('pointerdown', (ev) => {
+  ev.preventDefault();
+  if (holding) return;
+  holding = true;
+  pressT0 = performance.now();
+  setFloorUI('waiting');
+  socket.emit('requestFloor', { groupId });
+});
+$('ptt').addEventListener('pointerup', release);
+$('ptt').addEventListener('pointercancel', release);
+$('ptt').addEventListener('pointerleave', release);
+
+function setFloorUI(state, data = {}) {
+  const el = $('floorState'); const btn = $('ptt');
+  btn.classList.remove('granted', 'waiting');
+  if (state === 'granted') { el.textContent = '🔴 Estás hablando'; btn.classList.add('granted'); }
+  else if (state === 'waiting') { el.textContent = '⏳ Pidiendo la palabra…'; btn.classList.add('waiting'); }
+  else if (state === 'taken') { el.textContent = `🗣️ Habla ${data.holder}`; }
+  else if (state === 'denied') { el.textContent = `⛔ ${data.reason}${data.holder ? ` (habla ${data.holder})` : ''}`; }
+  else { el.textContent = '🟢 Canal libre'; }
+}
+
+function renderKPI() {
+  const s = [...samples].sort((a, b) => a - b);
+  const p95 = s[Math.max(0, Math.ceil(s.length * 0.95) - 1)];
+  const avg = Math.round(s.reduce((x, y) => x + y, 0) / s.length);
+  const ok = p95 < 300 ? '✅' : '❌';
+  $('kpi').textContent = `muestras: ${s.length}   media: ${avg} ms   p95: ${p95} ms ${ok} (objetivo <300)\núltimas: ${samples.slice(-10).join(', ')} ms`;
+}
+</script>
+</body>
+</html>
