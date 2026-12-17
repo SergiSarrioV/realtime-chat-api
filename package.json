@@ -11,7 +11,7 @@
   },
   "keywords": [],
   "author": "Sergi Sarrió",
-  "license": "MIT",
+  "license": "UNLICENSED",
   "dependencies": {
     "amqplib": "^0.10.5",
     "bcryptjs": "^3.0.2",
