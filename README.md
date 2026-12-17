@@ -1,7 +1,7 @@
 # Realtime Chat API
 
 [![CI](https://github.com/SergiSarrioV/realtime-chat-api/actions/workflows/ci.yml/badge.svg)](https://github.com/SergiSarrioV/realtime-chat-api/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: All rights reserved](https://img.shields.io/badge/License-All_rights_reserved-lightgrey.svg)](LICENSE)
 
 A real-time messaging backend for team chat apps: private and room messages over WebSockets, a REST API, and offline delivery through a message queue.
 
@@ -241,4 +241,4 @@ tests/              Unit and integration tests
 
 ## License
 
-[MIT](LICENSE) © Sergi Sarrió
+© 2025-2026 Sergi Sarrió. All rights reserved. The code is public so that you can read and review it, but it is not open source. See [LICENSE](LICENSE).
