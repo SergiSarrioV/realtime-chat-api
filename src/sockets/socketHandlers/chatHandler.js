@@ -22,12 +22,15 @@ module.exports = {
     // Función para manejar el envío de mensajes privados
     handlePrivateMessage: async (socket, io, data, connectedUsers) => {
         try {
-            const { sender, receiver, message } = data;
-            logger.info(`Manejando mensaje privado de ${sender} para ${receiver}: ${message}`);
+            const { receiver, message } = data;
+            // El remitente es el usuario del token (socket.userId), NO un id del payload:
+            // así nadie puede enviar mensajes en nombre de otro.
+            const sender = socket.userId;
+            logger.info(`Manejando mensaje privado de ${sender} para ${receiver}`);
             
             // Verificar que los parámetros necesarios estén presentes
             if (!sender || !receiver || !message) {
-                throw new Error("Faltan parámetros obligatorios (sender, receiver, message)");
+                throw new Error("Faltan parámetros obligatorios (receiver, message)");
             }
             
             // Crear y guardar el mensaje en la base de datos
